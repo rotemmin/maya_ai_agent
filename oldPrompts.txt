@@ -19,6 +19,17 @@
         f"הקפד להתאים במדויק בין ה-report_id שקיבלת בקלט לניתוח שלו:\n\n"
     },
     "third":{
-        
+        class IndividualReportAnalysis(BaseModel):
+    report_id: str
+    is_regulatory_noise: bool = Field(description="האם הדוח טכני/בירוקרטי לחלוטין וצריך להיחסם מהטלגרם")
+    importance_score: int = Field(description="ציון מ-1 עד 5 לפי חוקי הברזל המוגדרים")
+    one_sentence_summary: str = Field(description="תקציר ברור בשורה אחת. לדוגמה, בעלי עניין: 'X קנה/מכר ומחזיק Y%'")
+
+    involved_actor: Optional[str] = Field(None, description="שם הגוף או בעל העניין שביצע את הפעולה (למשל: ילין לפידות, שם המנכ''ל)")
+    specific_action: Optional[str] = Field(None, description="הפעולה המדויקת שבוצעה (למשל: חדל להיות בעל עניין, רכש מניות, העמיד הלוואה)")
+    financial_volume: Optional[str] = Field(None, description="היקף כספי או אחוז החזקה חדש אם מצוין (למשל: 500 אלף ש''ח, 4.8%)")
+
+    actionable_insight: str = Field(description="השורה התחתונה והמשמעות הכלכלית הצינית והפרקטית למשקיעים. חל איסור מוחלט להשתמש בקלישאות כלליות כמו 'עשוי להעיד על אמון', 'יש לעקוב' או 'שינוי אסטרטגי פוטנציאלי'. תחת זאת, נתח את הנתונים מהדוח: האם מדובר ברכישה אגרסיבית בשוק או מימוש אופציות? מה אחוז ההחזקה המדויק ואיך הוא משפיע על מפת השליטה בחברה? האם הגוף הנכנס מוכר בשוק (למשל מוסדי מוביל לעומת חברה פרטית)? נסח תובנה קצרה, חדה וממוקדת שוק בלבד.")
+    categories: List[str]
     }
 } 
