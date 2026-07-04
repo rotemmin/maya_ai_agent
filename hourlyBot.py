@@ -382,12 +382,12 @@ if __name__ == "__main__":
     cleanup_old_history()
     last_cleanup_day = datetime.now().day
     
-    while True:
-        # פעם ביום (כשהיום מתחלף) נבצע ניקוי של ההיסטוריה הישנה
-        if datetime.now().day != last_cleanup_day:
-            cleanup_old_history()
-            last_cleanup_day = datetime.now().day
-            
-        scan_maya_and_process_batch()
-        print(f"😴 ממתין שעה אחת לסבב הבא... [{datetime.now().strftime('%H:%M:%S')}]")
-        time.sleep(3600)
+    # while True:
+    #     # פעם ביום (כשהיום מתחלף) נבצע ניקוי של ההיסטוריה הישנה
+    #     if datetime.now().day != last_cleanup_day:
+    #         cleanup_old_history()
+    #         last_cleanup_day = datetime.now().day
+    #
+    scan_maya_and_process_batch()
+    print(f"😴 ממתין שעה אחת לסבב הבא... [{datetime.now().strftime('%H:%M:%S')}]")
+    time.sleep(3600)
