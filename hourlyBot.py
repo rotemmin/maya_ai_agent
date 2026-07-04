@@ -60,7 +60,7 @@ BLACKLIST_KEYWORDS = [
 # 3. פונקציות עזר (לוגים, היסטוריה ושעות)
 # ==========================================
 
-HISTORY_FILE = "processed_reports.json"
+HISTORY_FILE = "processed/processed_reports.json"
 
 def load_processed_ids() -> set:
     if os.path.exists(HISTORY_FILE):

@@ -4,7 +4,7 @@ on:
   schedule:
     # מריץ את הבוט בכל שעה עגולה (לפי שעון UTC)
     - cron: '0 * * * *'
-  workflow_dispatch: # מאפשר לך להפעיל את הבוט גם ידנית בלחיצת כפתור ב-GitHub
+  workflow_dispatch: # מאפשר הפעלה ידנית
 
 jobs:
   run-bot:
@@ -18,6 +18,14 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: '3.10'
+
+    - name: Restore Processed Reports Cache
+      uses: actions/cache@v4
+      with:
+        path: processed/
+        key: maya-reports-cache-${{ github.run_id }}
+        restore-keys: |
+          maya-reports-cache-
 
     - name: Install dependencies
       run: |
@@ -35,3 +43,8 @@ jobs:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         USER_AGENT: ${{ secrets.USER_AGENT }}
       run: python hourlyBot.py
+
+    # שלב חיוני: אם התיקייה processed לא קיימת (בריצה הראשונה), ניצור אותה כדי שהקש לא ייכשל
+    - name: Ensure processed directory exists for cache save
+      if: always()
+      run: mkdir -p processed
