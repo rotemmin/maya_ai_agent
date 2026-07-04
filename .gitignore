@@ -1,0 +1,5 @@
+.venv/
+.env
+processed/
+*.json
+__pycache__/

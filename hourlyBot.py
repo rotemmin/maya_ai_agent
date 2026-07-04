@@ -1,0 +1,393 @@
+import os
+import time
+import json
+from datetime import datetime, timedelta
+from typing import List, Optional
+from pydantic import BaseModel, Field
+from google import genai
+from google.genai import types
+from playwright.sync_api import sync_playwright
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+import requests
+
+load_dotenv()
+# ==========================================
+# 1. הגדרות סכמת ה-Pydantic לפלט מובנה מה-AI
+# ==========================================
+
+class IndividualReportAnalysis(BaseModel):
+    report_id: str
+    is_regulatory_noise: bool = Field(description="האם הדוח טכני/בירוקרטי לחלוטין וצריך להיחסם מהטלגרם")
+    importance_score: int = Field(description="ציון מ-1 עד 5 לפי חוקי הברזל המוגדרים")
+    one_sentence_summary: str = Field(description="תקציר ברור בשורה אחת. לדוגמה, בעלי עניין: 'X קנה/מכר ומחזיק Y%'")
+    
+    involved_actor: Optional[str] = Field(None, description="שם הגוף או בעל העניין שביצע את הפעולה (למשל: ילין לפידות, שם המנכ''ל)")
+    specific_action: Optional[str] = Field(None, description="הפעולה המדויקת שבוצעה (למשל: חדל להיות בעל עניין, רכש מניות, העמיד הלוואה)")
+    financial_volume: Optional[str] = Field(None, description="היקף כספי או אחוז החזקה חדש אם מצוין (למשל: 500 אלף ש''ח, 4.8%)")
+    
+    actionable_insight: str = Field(description="השורה התחתונה והמשמעות הכלכלית הצינית והפרקטית למשקיעים. חל איסור מוחלט להשתמש בקלישאות כלליות כמו 'עשוי להעיד על אמון', 'יש לעקוב' או 'שינוי אסטרטגי פוטנציאלי'. תחת זאת, נתח את הנתונים מהדוח: האם מדובר ברכישה אגרסיבית בשוק או מימוש אופציות? מה אחוז ההחזקה המדויק ואיך הוא משפיע על מפת השליטה בחברה? האם הגוף הנכנס מוכר בשוק (למשל מוסדי מוביל לעומת חברה פרטית)? נסח תובנה קצרה, חדה וממוקדת שוק בלבד.")
+    categories: List[str]
+
+class BatchMayaReportTriage(BaseModel):
+    reports_analysis: List[IndividualReportAnalysis]
+
+# ==========================================
+# 2. רשימת הבלקליסט הקשיחה (Rule-based Filter)
+# ==========================================
+
+BLACKLIST_KEYWORDS = [
+    # --- הנהלה ובעלי עניין (טכני ובירוקרטי) ---
+    "מועד פרסום דוחות", "תיקון טעות סופר במסמכי אסיפה", "ארכה להגשת דוחות",
+    "תנאי כהונה", "הסכמי ניהול", "שיפוי פטור וביטוח", "מרשם בעלי מניות", 
+    "חוק היעוץ-החזקה מעל 5%", "חוק היעוץ-ירידה מ-5%", "דוח נאמן לאגרות החוב", 
+    "רישום מיזוג ברשם החברות", "אשראי בר דיווח", "מניות רדומות-שינוי במספר המניות",
+    "מינוי רו\"ח", "חדל לכהן כרו\"ח", "מינוי מבקר פנימי", "חדל לכהן כמבקר פנימי",
+    
+    # --- מוצרים מורכבים (תעודות סל ומדדים) ---
+    "מחיר יח' ערב הנפקה", "הודעה משלימה", "שיעור נכיון", "מקדם/מרווח ריבית", 
+    "מקדם גלגול", "דמי ניהול (תעודת סל)", "עמלת המרה", "מקדם איזון חדשי", 
+    "מקדם/משקל בתע' מורכבות", "נתונים לשווי הוגן יומי", "שערוך שווי נאות חדשי", 
+    "השוואת תשואות מ.מדדים",
+    
+    # --- מנגנוני מסחר ופרטי תאגיד שוטפים ---
+    "פתיחת מסחר", "עילת 1 אגורה", "טעות מסחר", "עושה שוק",
+    "מתכונת דיווח באנגלית", "מסמכי התאגדות", "שינוי מדד/משקל במדד", "זיקה לישראל"
+    # הסרנו את "הנפקה לעובדים" כדי שהסוכן יבחן אירועי אופציות חריגים של בכירים
+]
+
+# ==========================================
+# 3. פונקציות עזר (לוגים, היסטוריה ושעות)
+# ==========================================
+
+HISTORY_FILE = "processed_reports.json"
+
+def load_processed_ids() -> set:
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            try:
+                data = json.load(f)
+                return set(data.keys())
+            except:
+                return set()
+    return set()
+
+def save_processed_report_history(report_id: str, company: str, title: str, analysis: IndividualReportAnalysis):
+    data = {}
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            try: data = json.load(f)
+            except: pass
+            
+    data[report_id] = {
+        "company_name": company,
+        "title": title,
+        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "analysis": analysis.model_dump()
+    }
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+def cleanup_old_history():
+    """ מנקה רשומות ישנות מעל 14 יום כדי למנוע קובץ ענק, אך שומר על זיכרון כפילויות לטווח קצר """
+    if not os.path.exists(HISTORY_FILE):
+        return
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        
+        cutoff = datetime.now() - timedelta(days=14)
+        new_data = {}
+        
+        for r_id, info in data.items():
+            processed_at_str = info.get("processed_at", "")
+            try:
+                processed_at = datetime.strptime(processed_at_str, "%Y-%m-%d %H:%M:%S")
+                if processed_at > cutoff:
+                    new_data[r_id] = info
+            except:
+                new_data[r_id] = info # אם יש שגיאה בפורמט, נשמור לביטחון
+                
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(new_data, f, ensure_ascii=False, indent=4)
+        print("🧹 בוצע ניקוי אוטומטי להיסטוריה (נמחקו רשומות ישנות מ-14 יום).")
+    except Exception as e:
+        print(f"⚠️ שגיאה בניקוי ההיסטוריה: {e}")
+
+def is_active_hours() -> bool:
+    current_hour = datetime.now().hour
+    if 1 <= current_hour < 7:
+        return False
+    return True
+
+def extract_text_from_html(html_content: str) -> str:
+    soup = BeautifulSoup(html_content, "html.parser")
+    for script in soup(["script", "style"]):
+        script.extract()
+    return " ".join(soup.get_text().split())
+
+def escape_markdown(text: str) -> str:
+    if not text:
+        return ""
+    return text.replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
+
+# ==========================================
+# 4. משלוח הודעה מעוצבת לטלגרם
+# ==========================================
+
+def send_telegram_notification(company: str, analysis: IndividualReportAnalysis, html_link: str):
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not bot_token or not chat_id:
+        print("⚠️ חסרים נתוני TELEGRAM בתהליך הסביבה (ENV)")
+        return
+    
+    # שימוש במשתנים המנוקים מטקסטים חופשיים של ה-AI
+    clean_company = escape_markdown(company)
+    clean_summary = escape_markdown(analysis.one_sentence_summary)
+    clean_insight = escape_markdown(analysis.actionable_insight)
+    clean_actor = escape_markdown(analysis.involved_actor) if analysis.involved_actor else None
+    clean_action = escape_markdown(analysis.specific_action) if analysis.specific_action else None
+    clean_volume = escape_markdown(analysis.financial_volume) if analysis.financial_volume else None
+    clean_tags = escape_markdown(', '.join(analysis.categories))
+
+    msg = (
+        f"🚨 *דיווח מהותי: {clean_company}*\n"
+        f"📋 *נושא:* {clean_summary}\n"
+        f"🔥 *חשיבות:* {analysis.importance_score}/5\n\n"
+    )
+    
+    if clean_actor:
+        msg += f"👤 *הגורם הפועל:* {clean_actor}\n"
+    if clean_action:
+        msg += f"⚙️ *הפעולה:* {clean_action}\n"
+    if clean_volume:
+        msg += f"💰 *היקף/אחוז:* {clean_volume}\n"
+        
+    msg += (
+        f"\n💡 *תובנת אנליסט:* {clean_insight}\n\n"
+        f"🏷️ *תגיות:* {clean_tags}\n"
+        f"🔗 [לדיווח המלא במאיה]({html_link})"
+    )
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    try:
+        res = requests.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "Markdown"})
+        if res.status_code != 200:
+            print(f"❌ טלגרם החזיר שגיאה {res.status_code}: {res.text}")
+    except Exception as e:
+        print(f"❌ שגיאה במשלוח לטלגרם: {e}")
+
+# ==========================================
+# 5. מנוע ניתוח ה-AI המרכזי
+# ==========================================
+
+def analyze_batch_with_ai(batch_input_text) -> Optional[BatchMayaReportTriage]:
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY")
+    )
+    
+    prompt = (
+        f"אתה אנליסט פיננסי בכיר ומנהל קרן השקעות אגרסיבית בשוק ההון הישראלי.\n"
+        f"תפקידך הבלעדי הוא לנתח את הדיווחים הבאים מבורסת תל אביב, לחלץ נתונים קריטיים, ולסנן רעש רגולטורי/בירוקרטי.\n\n"
+        
+        f"--- חוקי ברזל קשיחים לקביעת importance_score ו-is_regulatory_noise ---\n"
+        f"קביעת הציון היא אובייקטיבית לחלוטין לפי סוג האירוע, ללא קשר למורכבות הדוח:\n"
+        f"1. ציון 5 (קריטי / סיכון או הזדמנות קצה): \n"
+        f"   - דוחות כספיים מלאים (רבעוני, שנתי) ואזהרות רווח/הערכות מקדמיות חריגות.\n"
+        f"   - אירועי קצה: העמדה לפירעון מיידי של אג\"ח, השעיית מסחר, מחיקה, הפיכה לחברה פרטית.\n"
+        f"   - אירועי הנהלה חריגים: עזיבה מיידית או פיטורין של מנכ\"ל או יו\"ר דירקטוריון בפתאומיות.\n\n"
+        
+        f"2. ציון 4 (מהותי / משנה כיוון אסטרטגי):\n"
+        f"   - עסקאות מיזוגים ורכישות (M&A), העברת שליטה, או עסקאות מהותיות במיוחד עם בעלי שליטה.\n"
+        f"   - שינויי בעלי עניין קריטיים: דיווחים מסוג 'החל להיות בעל עניין' או 'חדל להיות בעל עניין' (מעבר מעל/מתחת ל-5%).\n"
+        f"   - גיוסי הון וחוב משמעותיים: הנפקה גדולה לציבור או למוסדיים, פדיון מוקדם מלא של סדרות אג\"ח.\n"
+        f"   - אירועים משפטיים מהותיים: פשרות ענק או החלטות דרמטיות של בית משפט.\n\n"
+        
+        f"3. ציון 3 (למעקב בלבד - לא מעניין לטלגרם):\n"
+        f"   - מצגות שוק, אירועי משקיעים שגרתיים, הערכות שווי שגרתיות.\n"
+        f"   - שינויי החזקות קטנים של בעלי עניין בתוך הטווח הרגיל (ללא שינוי סטטוס ל'החל' או 'חדל').\n\n"
+        
+        f"4. ציון 1-2 (רעש רגולטורי מובהק - הגדר is_regulatory_noise = true):\n"
+        f"   - כל דיווח טכני, בירוקרטי, חלוקת אופציות סטנדרטית, או הודעות זימון אסיפה שגרתיות.\n\n"
+        
+        f"--- הנחיות לחילוץ נתונים (Entity Extraction) ---\n"
+        f"- involved_actor: שם הגוף/האדם המדויק שפעל.\n"
+        f"- specific_action: הפעולה המדויקת שבוצעה.\n"
+        f"- financial_volume: המספר הפיננסי או האחוז המרכזי בדיווח (למשל: '4.8%', '50 מיליון ש\"ח').\n\n"
+        
+        f"--- הנחיה קשיחה לשדה actionable_insight ---\n"
+        f"עליך לספק את השורה התחתונה הכלכלית מנקודת מבט של משקיע. \n"
+        f"חל איסור מוחלט להשתמש במשפטים גנריים כמו 'עשוי להעיד על אמון', 'יש לעקוב אחר ההתפתחויות' או 'מצביע על שינוי אסטרטגי פוטנציאלי'.\n"
+        f"במקום זאת, התמקד בעובדות היבשות והמספרים מתוך הדוח: מה המשמעות הכלכלית המיידית של הפעולה? (למשל: 'הזרמת הון של X ש\"ח לחברה המקטינה את המינוף', 'יציאת גוף מוסדי גדול מהחזקה שעלולה ללחוץ על הנייר', 'פדיון האג\"ח חוסך לחברה תשלומי ריבית עתידיים'). אם הדוח טכני (ציון 1-2), כתוב בשדה זה בקצר: 'דיווח טכני שגרתי'.\n\n"
+        
+        f"דגש על טקסט: אל תשתמש בתווי עיצוב מיוחדים כגון כוכביות (*) או קווים תחתונים (_) בתוך ערכי השדות ב-JSON.\n\n"
+        f"הנה הדיווחים לניתוח. החזר את התשובה במבנה ה-JSON הנדרש והתאם במדויק בין ה-report_id לניתוח שלו:\n\n"
+        f"{batch_input_text}"
+    )
+    
+    try:
+        response = client.models.generate_content(
+            model='gemini-2.5-flash',
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=BatchMayaReportTriage,
+                temperature=0.15
+            ),
+        )
+        return BatchMayaReportTriage.model_validate_json(response.text)
+    except Exception as e:
+        print(f"❌ שגיאה בניתוח ה-AI הקהילתי (Batch): {e}")
+        return None
+
+# ==========================================
+# 6. לולאת הסריקה והאיסוף (Playwright + Rules)
+# ==========================================
+
+def scan_maya_and_process_batch():
+    if not is_active_hours():
+        print(f"😴 [{time.strftime('%H:%M:%S')}] שעות שינה (01:00-07:00). הסוכן נח.")
+        return
+
+    user_agent = os.getenv("USER_AGENT")
+    processed_ids = load_processed_ids()
+    
+    print(f"\n🔄 [{time.strftime('%H:%M:%S')}] מתחיל סבב איסוף מפיד הבורסה...")
+    
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(user_agent=user_agent)
+            page = context.new_page()
+            page.set_default_timeout(20000) 
+            
+            with page.expect_response("**/api/v1/reports/companies**", timeout=30000) as response_info:
+                page.goto("https://maya.tase.co.il/reports/company", wait_until="networkidle")
+            
+            raw_reports = response_info.value.json()
+            new_reports_found = []
+            
+            # 🔥 תיקון קריטי 1: משנים ל-continue כדי לסרוק את כל הדלתא בלי לפספס דוחות שנכנסו באיחור
+            for report in raw_reports:  
+                report_id = str(report.get("id"))
+                title = report.get("title", "")
+                
+                if not report_id:
+                    continue
+                
+                if report_id in processed_ids:
+                    continue
+                
+                is_blacklist = any(keyword in title for keyword in BLACKLIST_KEYWORDS)
+                if is_blacklist:
+                    print(f"🗑️ [סינון אוטומטי] דילוג על דוח {report_id} - '{title}' (רעש ידוע מראש)")
+                    fake_analysis = IndividualReportAnalysis(
+                        report_id=report_id,
+                        is_regulatory_noise=True,
+                        importance_score=1,
+                        one_sentence_summary=f"סינון אוטומטי במערכת: {title}",
+                        actionable_insight="אין, רעש רגולטורי מסונן קשיח.",
+                        categories=["רעש מסונן"]
+                    )
+                    save_processed_report_history(report_id, "מסונן", title, fake_analysis)
+                    continue
+                
+                new_reports_found.append(report)
+            
+            new_reports_found.reverse()
+            
+            if not new_reports_found:
+                print("😴 לא נמצאו דיווחים מעניינים חדשים בסבב הנוכחי.")
+                browser.close()
+                return # יוצא בצורה נקייה, הלולאה הראשית למטה תמתין שעה.
+            
+            print(f"🔔 נמצאו {len(new_reports_found)} דיווחים פוטנציאליים ל-AI. מתחיל באיסוף HTML...")
+            
+            batch_data_map = {}
+            prompt_builder = ""
+            
+            for report in new_reports_found:
+                report_id = str(report.get("id"))
+                title = report.get("title", "ללא כותרת")
+                companies_list = report.get("companies", [])
+                company_name = companies_list[0].get("name", "לא ידוע") if companies_list else "כללי"
+                html_link = f"https://maya.tase.co.il/he/reports/companies/{report_id}?attachmentType=htm"
+                
+                print(f"📥 מוריד תוכן: {company_name} - '{title}'")
+                
+                try:
+                    page.goto(html_link, wait_until="domcontentloaded", timeout=15000)
+                    report_text = extract_text_from_html(page.content())
+                    
+                    batch_data_map[report_id] = {
+                        "company_name": company_name,
+                        "title": title,
+                        "html_link": html_link
+                    }
+                    
+                    prompt_builder += f"--- תחילת דוח ---\n"
+                    prompt_builder += f"REPORT_ID: {report_id}\n"
+                    prompt_builder += f"חברה: {company_name}\n"
+                    prompt_builder += f"כותרת: {title}\n"
+                    prompt_builder += f"תוכן הדוח:\n{report_text}\n"
+                    prompt_builder += f"--- סיום דוח ---\n\n"
+                    
+                except Exception as page_err:
+                    print(f"⚠️ דילוג על דוח {report_id} עקב בעיית טעינה: {page_err}")
+                    continue
+                
+                time.sleep(0.5)
+                
+            browser.close()
+            
+            if not batch_data_map:
+                print("⚠️ לא נאסף מידע מאף דוח סלקטיבי בסבב הנוכחי.")
+                return
+
+            print(f"🧠 שולח בקשת Batch מרוכזת ל-Gemini עבור {len(batch_data_map)} דיווחים...")
+            batch_response = analyze_batch_with_ai(prompt_builder)
+            
+            if batch_response and batch_response.reports_analysis:
+                print(f"✅ התקבל ניתוח מרוכז. מעבד ומסנן לטלגרם...")
+                
+                for analysis_item in batch_response.reports_analysis:
+                    r_id = str(analysis_item.report_id)
+                    
+                    if r_id in batch_data_map:
+                        meta = batch_data_map[r_id]
+                        
+                        if analysis_item.importance_score >= 4 and not analysis_item.is_regulatory_noise:
+                            print(f"🚀 [שליחה] {meta['company_name']} עלה לטלגרם!")
+                            send_telegram_notification(meta['company_name'], analysis_item, meta['html_link'])
+                        else:
+                            print(f"📊 [JSON בלבד] {meta['company_name']} נשמר בהיסטוריה (חשיבות {analysis_item.importance_score})")
+                        
+                        save_processed_report_history(r_id, meta['company_name'], meta['title'], analysis_item)
+            else:
+                print("❌ סבב ה-Batch נכשל או החזיר פלט ריק מגוגל.")
+                
+    except Exception as e:
+        print(f"❌ שגיאה כללית במהלך סבב ה-Batch: {e}")
+
+# ==========================================
+# 7. נקודת הכניסה הראשית (לולאה אינסופית)
+# ==========================================
+
+if __name__ == "__main__":
+    print("🚀 סוכן מאיה ההיברידי (V2-Production) הופעל בהצלחה!")
+    print("המערכת תסרוק את הפיד ותבצע פניית AI מרוכזת פעם בשעה.")
+    
+    # ריצת ניקוי ראשונית להיסטוריה ישנה בהפעלה
+    cleanup_old_history()
+    last_cleanup_day = datetime.now().day
+    
+    while True:
+        # פעם ביום (כשהיום מתחלף) נבצע ניקוי של ההיסטוריה הישנה
+        if datetime.now().day != last_cleanup_day:
+            cleanup_old_history()
+            last_cleanup_day = datetime.now().day
+            
+        scan_maya_and_process_batch()
+        print(f"😴 ממתין שעה אחת לסבב הבא... [{datetime.now().strftime('%H:%M:%S')}]")
+        time.sleep(3600)
