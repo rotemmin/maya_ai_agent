@@ -404,4 +404,3 @@ if __name__ == "__main__":
     #
     scan_maya_and_process_batch()
     print(f"😴 ממתין שעה אחת לסבב הבא... [{datetime.now().strftime('%H:%M:%S')}]")
-    time.sleep(3600)
