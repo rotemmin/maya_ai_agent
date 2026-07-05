@@ -16,7 +16,7 @@ load_dotenv()
 # 1. הגדרות סכמת ה-Pydantic לפלט מובנה מה-AI
 # ==========================================
 
-class IndividualReportAnalysis(BaseModel):
+class ReportAnalysis(BaseModel):
     report_id: str
     is_regulatory_noise: bool = Field(
         description="האם הדוח טכני/בירוקרטי לחלוטין וצריך להיחסם מהטלגרם"
@@ -48,7 +48,7 @@ class IndividualReportAnalysis(BaseModel):
     categories: List[str]
 
 class BatchMayaReportTriage(BaseModel):
-    reports_analysis: List[IndividualReportAnalysis]
+    reports_analysis: List[ReportAnalysis]
 
 # ==========================================
 # 2. רשימת הבלקליסט הקשיחה (Rule-based Filter)
@@ -90,7 +90,7 @@ def load_processed_ids() -> set:
                 return set()
     return set()
 
-def save_processed_report_history(report_id: str, company: str, title: str, analysis: IndividualReportAnalysis):
+def save_processed_report_history(report_id: str, company: str, title: str, analysis: ReportAnalysis):
     data = {}
     if os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -153,7 +153,7 @@ def escape_markdown(text: str) -> str:
 # 4. משלוח הודעה מעוצבת לטלגרם
 # ==========================================
 
-def send_telegram_notification(company: str, analysis: IndividualReportAnalysis, html_link: str):
+def send_telegram_notification(company: str, analysis: ReportAnalysis, html_link: str):
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not bot_token or not chat_id:
@@ -327,7 +327,7 @@ def scan_maya_and_process_batch():
                 is_blacklist = any(keyword in title for keyword in BLACKLIST_KEYWORDS)
                 if is_blacklist:
                     print(f"🗑️ [סינון אוטומטי] דילוג על דוח {report_id} - '{title}' (רעש ידוע מראש)")
-                    fake_analysis = IndividualReportAnalysis(
+                    fake_analysis = ReportAnalysis(
                         report_id=report_id,
                         is_regulatory_noise=True,
                         importance_score=1,
