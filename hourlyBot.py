@@ -262,7 +262,7 @@ def analyze_batch_with_ai(batch_input_text) -> Optional[BatchMayaReportTriage]:
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=BatchMayaReportTriage,
-                temperature=0.1  # טמפרטורה נמוכה לעקביות מירבית וחילוץ מדויק
+                temperature=0.1
             ),
         )
         return BatchMayaReportTriage.model_validate_json(response.text)
@@ -291,6 +291,7 @@ def send_raw_heartbeat(message: str):
 def scan_maya_and_process_batch():
     if not is_active_hours():
         print(f"😴 [{time.strftime('%H:%M:%S')}] שעות שינה (01:00-07:00). הסוכן נח.")
+        send_raw_heartbeat(f"😴 [{time.strftime('%H:%M:%S')}] שעות שינה (01:00-07:00). הסוכן נח.")
         return
 
     user_agent = os.getenv("USER_AGENT")
