@@ -415,9 +415,9 @@ def scan_maya_and_process_batch():
                         
                         save_processed_report_history(r_id, meta['company_name'], meta['title'], analysis_item)
 
-                    if sent_to_telegram_count == 0:
-                        send_raw_heartbeat(
-                            f"🔍 סבב הושלם: נותחו {len(batch_response.reports_analysis)} דוחות ב-AI, אך כולם קיבלו חשיבות נמוכה מ-4.")
+                if sent_to_telegram_count == 0:
+                    send_raw_heartbeat(
+                        f"🔍 סבב הושלם: נותחו {len(batch_response.reports_analysis)} דוחות ב-AI, אך כולם קיבלו חשיבות נמוכה מ-4.")
             else:
                 print("❌ סבב ה-Batch נכשל או החזיר פלט ריק מגוגל.")
                 send_raw_heartbeat(
