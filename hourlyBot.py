@@ -3,7 +3,7 @@ import time
 import json
 from datetime import datetime, timedelta
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field as PydanticField
 from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
@@ -18,31 +18,31 @@ load_dotenv()
 
 class ReportAnalysis(BaseModel):
     report_id: str
-    is_regulatory_noise: bool = Field(
+    is_regulatory_noise: bool = PydanticField(
         description="האם הדוח טכני/בירוקרטי לחלוטין וצריך להיחסם מהטלגרם"
     )
-    importance_score: int = Field(
+    importance_score: int = PydanticField(
         description="ציון מ-1 עד 5 לפי חוקי הברזל המוגדרים"
     )
-    one_sentence_summary: str = Field(
+    one_sentence_summary: str = PydanticField(
         description="תקציר ברור בשורה אחת של *מה קרה בפועל*. חל איסור על כותרות כלליות כמו 'דיווח על עסקה'. דוגמה: 'החברה רוכשת 50% מקרקע באשדוד מחברת האם בסך 40 מיליון ש''ח'"
     )
 
-    involved_actor: Optional[str] = Field(
+    involved_actor: Optional[str] = PydanticField(
         None, description="שם הגוף או בעל העניין הספציפי שביצע את הפעולה"
     )
-    specific_action: Optional[str] = Field(
+    specific_action: Optional[str] = PydanticField(
         None, description="הפעולה המדויקת שבוצעה (למשל: מכירת מניות, אישור הסכם ניהול, רכישת פעילות קבלנית)"
     )
-    financial_volume: Optional[str] = Field(
+    financial_volume: Optional[str] = PydanticField(
         None, description="היקף כספי מדויק, תמורה, או אחוזי החזקה/שינוי (למשל: 12.5 מיליון ש''ח, 5.4% מההון)"
     )
 
     # 🔥 אופציונליים עבור מקרי רעש רגולטורי
-    transaction_details: Optional[str] = Field(
+    transaction_details: Optional[str] = PydanticField(
         None, description="חילוץ עובדתי קשיח של פרטי העסקה מתוך הטקסט: מה כוללת העסקה? מהם התנאים המסחריים העיקריים? (למשל: 'מתן שירותי ניהול לתקופה של 3 שנים בעלות שנתית של X, או רכישת מניות לפי שער Y')"
     )
-    actionable_insight: Optional[str] = Field(
+    actionable_insight: Optional[str] = PydanticField(
         None, description="השורה התחתונה והמשמעות הכלכלית למשקיעים. אסור להמליץ לבדוק או לעקוב. נתח את המשמעות: האם זה מעלה את המינוף? האם העסקה נעשתה בפרמיה או דיסקאונט על שווי השוק? האם מדובר בהזרמת מזומן נחוצה לחברה? האם זה גורם לחברה להיות אטרקטיבית יותר או פחות למשקיע?"
     )
     categories: List[str]

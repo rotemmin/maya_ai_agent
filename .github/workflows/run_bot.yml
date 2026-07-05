@@ -13,9 +13,8 @@ jobs:
 
     - name: Set up Python
       uses: actions/setup-python@v6
-
-    - name: Cache dependencies
-      uses: actions/cache@v5
+      with:
+        cache: 'pip'
 
     - name: Restore Processed Reports Cache
       uses: actions/cache@v5
@@ -42,7 +41,6 @@ jobs:
         USER_AGENT: ${{ secrets.USER_AGENT }}
       run: python hourlyBot.py
 
-    # שלב חיוני: אם התיקייה processed לא קיימת (בריצה הראשונה), ניצור אותה כדי שהקש לא ייכשל
     - name: Ensure processed directory exists for cache save
       if: always()
       run: mkdir -p processed
