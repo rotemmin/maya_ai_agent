@@ -181,11 +181,17 @@ def send_telegram_notification(company: str, analysis: IndividualReportAnalysis,
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     try:
-        res = requests.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "Markdown"})
-        if res.status_code != 200:
-            print(f"❌ טלגרם החזיר שגיאה {res.status_code}: {res.text}")
+        res = requests.post(url, json={"chat_id": chat_id, "text": msg,
+                                       "parse_mode": "Markdown"})
+        # מעורר שגיאה במקרה של קוד HTTP שאינו 200
+        res.raise_for_status()
+        print(f"🚀 [שליחה] ההודעה עבור {company} נשלחה בהצלחה לטלגרם!")
+    except requests.exceptions.HTTPError as http_err:
+        print(f"❌ שגיאת API של טלגרם עבור {company}: {http_err}")
+        print(
+            f"📄 תגובת השרת המלאה: {res.text}")  # יציף שגיאות כמו Bad Request (Markdown פגום) או Unauthorized
     except Exception as e:
-        print(f"❌ שגיאה במשלוח לטלגרם: {e}")
+        print(f"❌ שגיאה כללית במשלוח לטלגרם: {e}")
 
 # ==========================================
 # 5. מנוע ניתוח ה-AI המרכזי
@@ -255,6 +261,20 @@ def analyze_batch_with_ai(batch_input_text) -> Optional[BatchMayaReportTriage]:
         print(f"❌ שגיאה בניתוח ה-AI הקהילתי (Batch): {e}")
         return None
 
+def send_raw_heartbeat(message: str):
+    """פונקציית עזר לשליחת הודעות מערכת כלליות לטלגרם"""
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not bot_token or not chat_id:
+        print(f" bot_token or chat_id is missing.")
+        return
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    try:
+        res = requests.post(url, json={"chat_id": chat_id, "text": message})
+        res.raise_for_status()
+    except Exception as e:
+        print(f"❌ נכשלה שליחת הודעת מערכת לטלגרם: {e}")
+
 # ==========================================
 # 6. לולאת הסריקה והאיסוף (Playwright + Rules)
 # ==========================================
@@ -266,8 +286,10 @@ def scan_maya_and_process_batch():
 
     user_agent = os.getenv("USER_AGENT")
     processed_ids = load_processed_ids()
-    
+
     print(f"\n🔄 [{time.strftime('%H:%M:%S')}] מתחיל סבב איסוף מפיד הבורסה...")
+
+    sent_to_telegram_count = 0
     
     try:
         with sync_playwright() as p:
@@ -313,6 +335,8 @@ def scan_maya_and_process_batch():
             
             if not new_reports_found:
                 print("😴 לא נמצאו דיווחים מעניינים חדשים בסבב הנוכחי.")
+                send_raw_heartbeat(
+                    "🔄 סריקת מאיה הושלמה: אין דוחות חדשים בפיד.")
                 browser.close()
                 return # יוצא בצורה נקייה, הלולאה הראשית למטה תמתין שעה.
             
@@ -357,6 +381,8 @@ def scan_maya_and_process_batch():
             
             if not batch_data_map:
                 print("⚠️ לא נאסף מידע מאף דוח סלקטיבי בסבב הנוכחי.")
+                send_raw_heartbeat(
+                    "⚠️ סריקת מאיה: נמצאו דוחות, אך נכשלה שליפת התוכן שלהם (HTML טעינה).")
                 return
 
             print(f"🧠 שולח בקשת Batch מרוכזת ל-Gemini עבור {len(batch_data_map)} דיווחים...")
@@ -374,15 +400,23 @@ def scan_maya_and_process_batch():
                         if analysis_item.importance_score >= 4 and not analysis_item.is_regulatory_noise:
                             print(f"🚀 [שליחה] {meta['company_name']} עלה לטלגרם!")
                             send_telegram_notification(meta['company_name'], analysis_item, meta['html_link'])
+                            sent_to_telegram_count += 1
                         else:
                             print(f"📊 [JSON בלבד] {meta['company_name']} נשמר בהיסטוריה (חשיבות {analysis_item.importance_score})")
                         
                         save_processed_report_history(r_id, meta['company_name'], meta['title'], analysis_item)
+
+                    if sent_to_telegram_count == 0:
+                        send_raw_heartbeat(
+                            f"🔍 סבב הושלם: נותחו {len(batch_response.reports_analysis)} דוחות ב-AI, אך כולם קיבלו חשיבות נמוכה מ-4.")
             else:
                 print("❌ סבב ה-Batch נכשל או החזיר פלט ריק מגוגל.")
+                send_raw_heartbeat(
+                    "❌ שגיאה: סבב הניתוח ב-Gemini נכשל או החזיר פלט ריק.")
                 
     except Exception as e:
         print(f"❌ שגיאה כללית במהלך סבב ה-Batch: {e}")
+        send_raw_heartbeat(f"❌ שגיאת מערכת כללית בסוכן: {str(e)[:100]}")
 
 # ==========================================
 # 7. נקודת הכניסה הראשית (לולאה אינסופית)

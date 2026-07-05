@@ -2,9 +2,10 @@ name: Run Maya AI Agent
 
 on:
   schedule:
-    # מריץ את הבוט בכל שעה עגולה (לפי שעון UTC)
-    - cron: '0 * * * *'
-  workflow_dispatch: # מאפשר הפעלה ידנית
+    # ירוץ כל שעה עגולה (0) בין השעות 4 לפנות בוקר ל-10 בלילה בשעון UTC
+    # שזה 07:00 עד 01:00 שעון ישראל
+    - cron: '0 4-22 * * *'
+  workflow_dispatch:
 
 jobs:
   run-bot:
