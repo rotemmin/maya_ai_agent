@@ -496,6 +496,9 @@ def scan_maya_and_process_batch():
 
     finally:
         save_whole_db(db)
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            print("📂 CURRENT DB STATUS IN CACHE:")
+            print(f.read())
 
 
 # ==========================================
