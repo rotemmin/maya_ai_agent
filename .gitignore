@@ -2,4 +2,4 @@
 .env
 processed/
 *.json
-__pycache__/
+__pycache__/.idea/
