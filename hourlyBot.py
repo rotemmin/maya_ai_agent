@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, \
     timezone  # 🔥 תיקון: הוספת timezone לייבוא הראשי
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field as PydanticField
 from google import genai
 from google.genai import types
@@ -92,8 +93,8 @@ HISTORY_FILE = "processed/processed_reports.json"
 
 
 def get_israel_time() -> datetime:
-    """מחזירה אובייקט datetime מעודכן לפי שעון ישראל (UTC+3) בצורה מודרנית"""
-    return datetime.now(timezone.utc) + timedelta(hours=3)
+    """מחזירה את השעה הנוכחית בשעון ישראל, כולל מעבר אוטומטי בין שעון קיץ לחורף"""
+    return datetime.now(ZoneInfo("Asia/Jerusalem"))
 
 
 def is_active_hours() -> bool:
