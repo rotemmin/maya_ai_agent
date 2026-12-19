@@ -1,9 +1,10 @@
 import os
 import time
 import json
-from datetime import datetime, timedelta, \
-    timezone  # 🔥 תיקון: הוספת timezone לייבוא הראשי
+import html
+from datetime import datetime, timedelta
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field as PydanticField
 from google import genai
 from google.genai import types
@@ -13,6 +14,17 @@ from dotenv import load_dotenv
 import requests
 
 load_dotenv()
+
+# ==========================================
+# 0. הגדרות כלליות
+# ==========================================
+
+HISTORY_FILE = os.getenv("DB_PATH", "processed/processed_reports.json")
+OFFSET_FILE = os.getenv("OFFSET_PATH", "processed/telegram_offset.json")
+
+MAX_REPORT_CHARS = 20000      # קיצוץ טקסט דוח ארוך לפני שליחה ל-AI
+MAX_NEW_REPORTS_PER_RUN = 20  # הדוחות שנשארים יטופלו בריצה הבאה
+MAX_ATTEMPTS = 3              # כמה פעמים מנסים שוב דוח שנכשל
 
 
 # ==========================================
@@ -84,88 +96,81 @@ BLACKLIST_KEYWORDS = [
     "זיקה לישראל"
 ]
 
-# ==========================================
-# 3. פונקציות עזר (לוגים, היסטוריה ושעות)
-# ==========================================
 
-HISTORY_FILE = "processed/processed_reports.json"
-
+# ==========================================
+# 3. פונקציות עזר (היסטוריה ושעות)
+# ==========================================
 
 def get_israel_time() -> datetime:
-    """מחזירה אובייקט datetime מעודכן לפי שעון ישראל (UTC+3) בצורה מודרנית"""
-    return datetime.now(timezone.utc) + timedelta(hours=3)
+    """השעה בישראל, כולל מעבר אוטומטי בין שעון קיץ לחורף"""
+    return datetime.now(ZoneInfo("Asia/Jerusalem"))
 
 
 def is_active_hours() -> bool:
-    # 🔥 תיקון: שימוש בפונקציה המאוחדת get_israel_time כדי למנוע כפילויות לוגיקה ובאגים בשרת
     current_hour = get_israel_time().hour
-    if 1 <= current_hour < 7:
-        return False
-    return True
+    return not (1 <= current_hour < 7)
 
 
 def load_reports_db() -> dict:
-    """טוען את מסד הנתונים המלא של הדיווחים"""
     if os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             try:
                 return json.load(f)
-            except:
+            except Exception:
                 return {}
     return {}
 
 
 def save_whole_db(db: dict):
-    """שומר את מסד הנתונים המלא לדיסק"""
-    os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+    folder = os.path.dirname(HISTORY_FILE)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(db, f, ensure_ascii=False, indent=4)
+        json.dump(db, f, ensure_ascii=False, indent=2)
 
 
 def init_or_update_report_in_db(db: dict, report_id: str, company: str,
                                 title: str, status: str,
                                 analysis: Optional[ReportAnalysis] = None):
-    """רושם או מעדכן דיווח ב-DB עם סטטוס (success / failed / skipped)"""
+    """רושם או מעדכן דיווח ב-DB. שומר סימונים וספירת ניסיונות קיימים."""
+    prev = db.get(report_id, {})
     db[report_id] = {
         "company_name": company,
         "title": title,
         "status": status,
         "processed_at": get_israel_time().strftime("%Y-%m-%d %H:%M:%S"),
-        # 🔥 שונה לזמן ישראל אחיד ב-DB
-        "report_text": db.get(report_id, {}).get("report_text"),
-        "analysis": analysis.model_dump() if analysis else db.get(report_id,
-                                                                  {}).get(
-            "analysis")
+        "report_text": prev.get("report_text"),
+        "analysis": analysis.model_dump() if analysis else prev.get("analysis"),
+        "feedback": prev.get("feedback"),
+        "feedback_at": prev.get("feedback_at"),
+        "attempts": prev.get("attempts", 0),
     }
 
 
 def cleanup_old_history():
-    """ מנקה רשומות ישנות מעל 14 יום כדי למנוע קובץ ענק, אך שומר על זיכרון כפילויות לטווח קצר """
+    """מנקה רשומות ישנות מ-14 יום. שומר סימונים שלך ודוחות שעוד ינסו שוב."""
     db = load_reports_db()
     if not db:
         return
     try:
-        cutoff = get_israel_time() - timedelta(days=14)
+        cutoff = get_israel_time().replace(tzinfo=None) - timedelta(days=14)
         new_db = {}
-
         for r_id, info in db.items():
-            if info.get("status") == "failed":
+            if info.get("feedback"):
                 new_db[r_id] = info
                 continue
-
-            processed_at_str = info.get("processed_at", "")
-            try:
-                processed_at = datetime.strptime(processed_at_str,
-                                                 "%Y-%m-%d %H:%M:%S")
-                # הפיכת ה-datetime הנקרא ל-Naive (בלי tz) לצורך השוואה תקינה
-                if processed_at > cutoff.replace(tzinfo=None):
-                    new_db[r_id] = info
-            except:
+            if info.get("status") == "failed" and info.get("attempts", 0) < MAX_ATTEMPTS:
                 new_db[r_id] = info
-
+                continue
+            try:
+                processed_at = datetime.strptime(info.get("processed_at", ""),
+                                                 "%Y-%m-%d %H:%M:%S")
+                if processed_at > cutoff:
+                    new_db[r_id] = info
+            except Exception:
+                new_db[r_id] = info
         save_whole_db(new_db)
-        print(
-            "🧹 בוצע ניקוי אוטומטי להיסטוריה (נמחקו רשומות ישנות מ-14 יום, למעט תקלות).")
+        print(f"🧹 ניקוי היסטוריה: נשארו {len(new_db)} רשומות מתוך {len(db)}.")
     except Exception as e:
         print(f"⚠️ שגיאה בניקוי ההיסטוריה: {e}")
 
@@ -177,74 +182,154 @@ def extract_text_from_html(html_content: str) -> str:
     return " ".join(soup.get_text().split())
 
 
-def escape_markdown(text: str) -> str:
-    if not text:
-        return ""
-    return text.replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
+# ==========================================
+# 4. טלגרם: שליחה, כפתורים ואיסוף סימונים
+# ==========================================
+
+def esc(text) -> str:
+    return html.escape(text or "")
 
 
-# ==========================================
-# 4. משלוח הודעה מעוצבת לטלגרם
-# ==========================================
+def tg_call(method: str, payload: dict):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    res = requests.post(f"https://api.telegram.org/bot{token}/{method}",
+                        json=payload, timeout=30)
+    res.raise_for_status()
+    return res.json()["result"]
+
 
 def send_telegram_notification(company: str, analysis: ReportAnalysis,
                                html_link: str):
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if not bot_token or not chat_id:
+    if not os.getenv("TELEGRAM_BOT_TOKEN") or not chat_id:
         print("⚠️ חסרים נתוני TELEGRAM בתהליך הסביבה (ENV)")
         return
 
-    clean_company = escape_markdown(company)
-    clean_summary = escape_markdown(analysis.one_sentence_summary)
-    clean_insight = escape_markdown(analysis.actionable_insight)
-    clean_actor = escape_markdown(
-        analysis.involved_actor) if analysis.involved_actor else None
-    clean_action = escape_markdown(
-        analysis.specific_action) if analysis.specific_action else None
-    clean_volume = escape_markdown(
-        analysis.financial_volume) if analysis.financial_volume else None
-    clean_tags = escape_markdown(', '.join(analysis.categories))
-
     msg = (
-        f"🚨 *דיווח מהותי: {clean_company}*\n"
-        f"📋 *נושא:* {clean_summary}\n"
-        f"🔥 *חשיבות:* {analysis.importance_score}/5\n\n"
+        f"🚨 <b>דיווח מהותי: {esc(company)}</b>\n"
+        f"📋 <b>נושא:</b> {esc(analysis.one_sentence_summary)}\n"
+        f"🔥 <b>חשיבות:</b> {analysis.importance_score}/5\n\n"
     )
-
-    if clean_actor:
-        msg += f"👤 *הגורם הפועל:* {clean_actor}\n"
-    if clean_action:
-        msg += f"⚙️ *הפעולה:* {clean_action}\n"
-    if clean_volume:
-        msg += f"💰 *היקף/אחוז:* {clean_volume}\n"
-
+    if analysis.involved_actor:
+        msg += f"👤 <b>הגורם הפועל:</b> {esc(analysis.involved_actor)}\n"
+    if analysis.specific_action:
+        msg += f"⚙️ <b>הפעולה:</b> {esc(analysis.specific_action)}\n"
+    if analysis.financial_volume:
+        msg += f"💰 <b>היקף/אחוז:</b> {esc(analysis.financial_volume)}\n"
     msg += (
-        f"\n💡 *תובנת אנליסט:* {clean_insight}\n\n"
-        f"🏷️ *תגיות:* {clean_tags}\n"
-        f"🔗 [לדיווח המלא במאיה]({html_link})"
+        f"\n💡 <b>תובנת אנליסט:</b> {esc(analysis.actionable_insight)}\n\n"
+        f"🏷️ <b>תגיות:</b> {esc(', '.join(analysis.categories))}\n"
+        f'🔗 <a href="{html.escape(html_link, quote=True)}">לדיווח המלא במאיה</a>'
     )
 
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    keyboard = {"inline_keyboard": [[
+        {"text": "✅ מעניין", "callback_data": f"v:{analysis.report_id}"},
+        {"text": "❌ לא מעניין", "callback_data": f"x:{analysis.report_id}"},
+    ]]}
+
     try:
-        res = requests.post(url, json={"chat_id": chat_id, "text": msg,
-                                       "parse_mode": "Markdown"})
-        res.raise_for_status()
-        print(f"🚀 [שליחה] ההודעה עבור {company} נשלחה בהצלחה לטלגרם!")
-    except requests.exceptions.HTTPError as http_err:
-        print(f"❌ שגיאת API של טלגרם עבור {company}: {http_err}")
-        print(f"📄 תגובת השרת המלאה: {res.text}")
+        tg_call("sendMessage", {
+            "chat_id": chat_id, "text": msg[:4000], "parse_mode": "HTML",
+            "reply_markup": keyboard, "disable_web_page_preview": True})
+        print("🚀 התראה נשלחה לטלגרם.")
     except Exception as e:
-        print(f"❌ שגיאה כללית במשלוח לטלגרם: {e}")
+        print(f"❌ שגיאה במשלוח לטלגרם: {e}")
+
+
+def send_error_message(message: str):
+    """הודעת מערכת. משמשת רק לשגיאות."""
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not os.getenv("TELEGRAM_BOT_TOKEN") or not chat_id:
+        return
+    try:
+        tg_call("sendMessage", {"chat_id": chat_id, "text": message})
+    except Exception as e:
+        print(f"❌ נכשלה שליחת הודעת מערכת לטלגרם: {e}")
+
+
+def collect_feedback(db: dict):
+    """אוסף לחיצות ✅/❌ מאז הריצה הקודמת ושומר אותן ב-DB"""
+    chat_id = str(os.getenv("TELEGRAM_CHAT_ID"))
+    if not os.getenv("TELEGRAM_BOT_TOKEN"):
+        return
+
+    offset = 0
+    if os.path.exists(OFFSET_FILE):
+        try:
+            with open(OFFSET_FILE, "r") as f:
+                offset = json.load(f).get("offset", 0)
+        except Exception:
+            pass
+
+    try:
+        updates = tg_call("getUpdates", {
+            "offset": offset, "timeout": 0,
+            "allowed_updates": ["callback_query"]})
+    except Exception as e:
+        print(f"⚠️ לא הצלחתי לאסוף סימונים: {e}")
+        return
+
+    last_id = None
+    collected = 0
+    for upd in updates:
+        last_id = upd["update_id"]
+        cq = upd.get("callback_query")
+        if not cq:
+            continue
+        msg = cq.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != chat_id:
+            continue
+        action, _, report_id = cq.get("data", "").partition(":")
+        if action not in ("v", "x") or report_id not in db:
+            continue
+
+        liked = action == "v"
+        db[report_id]["feedback"] = "like" if liked else "dislike"
+        db[report_id]["feedback_at"] = get_israel_time().strftime("%Y-%m-%d %H:%M:%S")
+        db[report_id]["report_text"] = None
+        collected += 1
+
+        try:
+            tg_call("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            tg_call("editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": msg["message_id"],
+                "reply_markup": {"inline_keyboard": [[{
+                    "text": "✅ סומן כמעניין" if liked else "❌ סומן כלא מעניין",
+                    "callback_data": "noop"}]]}})
+        except Exception:
+            pass  # לחיצה ישנה מדי, לא קריטי
+
+    if last_id is not None:
+        folder = os.path.dirname(OFFSET_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(OFFSET_FILE, "w") as f:
+            json.dump({"offset": last_id + 1}, f)
+    print(f"📥 נאספו {collected} סימונים חדשים.")
+
+
+def build_preferences_block(db: dict, per_side: int = 8) -> str:
+    rows = sorted(
+        (i for i in db.values() if i.get("feedback") and i.get("analysis")),
+        key=lambda i: i.get("feedback_at", ""), reverse=True)
+    if len(rows) < 10:  # מעט מדי סימונים = רעש
+        return ""
+    liked = [f"- {i['company_name']}: {i['analysis']['one_sentence_summary']}"
+             for i in rows if i["feedback"] == "like"][:per_side]
+    disliked = [f"- {i['company_name']}: {i['analysis']['one_sentence_summary']}"
+                for i in rows if i["feedback"] == "dislike"][:per_side]
+    return ("העדפות המשתמשת (רק לכיול importance_score, לא לחילוץ עובדות):\n"
+            "דיווחים שסומנו כמעניינים:\n" + "\n".join(liked) +
+            "\nדיווחים שסומנו כלא מעניינים:\n" + "\n".join(disliked) + "\n\n")
 
 
 # ==========================================
 # 5. מנוע ניתוח ה-AI המרכזי
 # ==========================================
 
-def analyze_batch_with_ai(batch_input_text, max_retries: int = 3,
-                          backoff_factor: int = 10) -> Optional[
-    BatchMayaReportTriage]:
+def analyze_batch_with_ai(batch_input_text, preferences: str = "",
+                          max_retries: int = 3,
+                          backoff_factor: int = 10) -> Optional[BatchMayaReportTriage]:
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
     prompt = (
@@ -259,6 +344,7 @@ def analyze_batch_with_ai(batch_input_text, max_retries: int = 3,
         f"3. ציון 3 (למעקב בלבד - לא מעניין לטלגרם): מצגות שוק, שינויי החזקות קטנים ללא שינוי סטטוס חציית סף.\n"
         f"4. ציון 1-2 (רעש רגולטורי מובהק - הגדר is_regulatory_noise = true): דיווחים טכניים ובירוקרטיים. בשדות הפירוט כתוב בקצר: 'דיווח טכני שגרתי'.\n\n"
         f"דגש על טקסט: אל תשתמש בתווי עיצוב מיוחדים כגון כוכביות (*) או קווים תחתונים (_) בתוך ערכי השדות ב-JSON.\n\n"
+        f"{preferences}"
         f"הנה הדיווחים לניתוח. החזר את התשובה במבנה ה-JSON הנדרש והתאם במדויק בין ה-report_id לניתוח שלו:\n\n"
         f"{batch_input_text}"
     )
@@ -280,30 +366,13 @@ def analyze_batch_with_ai(batch_input_text, max_retries: int = 3,
             error_str = str(e)
             if "503" in error_str or "UNAVAILABLE" in error_str:
                 sleep_time = attempt * backoff_factor
-                print(
-                    f"⚠️ שגיאה 503 (עומס) מזוהה בניסיון {attempt}/{max_retries}. ממתין {sleep_time} שניות לפני ניסיון חוזר...")
+                print(f"⚠️ שגיאה 503 (עומס) בניסיון {attempt}/{max_retries}. ממתין {sleep_time} שניות...")
                 time.sleep(sleep_time)
             else:
-                print(
-                    f"❌ שגיאה בלתי צפויה ב-AI (לא שגיאת שרת זמנית), עוצר ניסיונות: {e}")
+                print(f"❌ שגיאה בלתי צפויה ב-AI, עוצר ניסיונות: {e}")
                 break
 
     return None
-
-
-def send_raw_heartbeat(message: str):
-    """פונקציית עזר לשליחת הודעות מערכת כלליות לטלגרם"""
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if not bot_token or not chat_id:
-        print(f" bot_token or chat_id is missing.")
-        return
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    try:
-        res = requests.post(url, json={"chat_id": chat_id, "text": message})
-        res.raise_for_status()
-    except Exception as e:
-        print(f"❌ נכשלה שליחת הודעת מערכת לטלגרם: {e}")
 
 
 # ==========================================
@@ -311,21 +380,19 @@ def send_raw_heartbeat(message: str):
 # ==========================================
 
 def scan_maya_and_process_batch():
-    israel_now_str = get_israel_time().strftime('%H:%M:%S')
-    if not is_active_hours():
-        print(f"😴 [{israel_now_str}] שעות שינה (01:00-07:00). הסוכן נח.")
-        send_raw_heartbeat(
-            f"😴 [{israel_now_str}] שעות שינה (01:00-07:00). הסוכן נח.")
-        return
-
-    user_agent = os.getenv("USER_AGENT")
     db = load_reports_db()
-
-    print(
-        f"\n🔄 [{get_israel_time().strftime('%H:%M:%S')}] מתחיל סבב איסוף מפיד הבורסה...")
-    sent_to_telegram_count = 0
-
     try:
+        # סימונים נאספים תמיד, גם בשעות השינה
+        collect_feedback(db)
+
+        if not is_active_hours():
+            print("😴 שעות שינה (01:00-07:00). הסוכן נח.")
+            return
+
+        user_agent = os.getenv("USER_AGENT")
+        print(f"\n🔄 [{get_israel_time().strftime('%H:%M:%S')}] מתחיל סבב איסוף מפיד הבורסה...")
+        sent_to_telegram_count = 0
+
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(user_agent=user_agent)
@@ -347,15 +414,11 @@ def scan_maya_and_process_batch():
                 if not report_id:
                     continue
 
-                if report_id in db and db[report_id].get("status") in [
-                    "success", "skipped"]:
+                if report_id in db and db[report_id].get("status") in ["success", "skipped"]:
                     continue
 
-                is_blacklist = any(
-                    keyword in title for keyword in BLACKLIST_KEYWORDS)
-                if is_blacklist:
-                    print(
-                        f"🗑️ [סינון אוטומטי] דילוג על דוח {report_id} - '{title}' (רעש ידוע מראש)")
+                if any(keyword in title for keyword in BLACKLIST_KEYWORDS):
+                    print(f"🗑️ [סינון אוטומטי] דילוג על דוח {report_id} (רעש ידוע מראש)")
                     fake_analysis = ReportAnalysis(
                         report_id=report_id,
                         is_regulatory_noise=True,
@@ -374,24 +437,21 @@ def scan_maya_and_process_batch():
                 new_reports_found.append(report)
 
             new_reports_found.reverse()
+            new_reports_found = new_reports_found[:MAX_NEW_REPORTS_PER_RUN]
 
-            failed_past_ids = [r_id for r_id, data in db.items() if
-                               data.get("status") == "failed"]
+            failed_past_ids = [r_id for r_id, data in db.items()
+                               if data.get("status") == "failed"
+                               and data.get("attempts", 0) < MAX_ATTEMPTS
+                               and data.get("report_text")]
             if failed_past_ids:
-                print(
-                    f"🔄 נמצאו {len(failed_past_ids)} דוחות שנכשלו בסבבים קודמים ויצורפו ל-Batch הנוכחי.")
+                print(f"🔄 {len(failed_past_ids)} דוחות שנכשלו בעבר יצורפו לסבב.")
 
             if not new_reports_found and not failed_past_ids:
-                print(
-                    "😴 לא נמצאו דיווחים חדשים או תקלות עבר לעיבוד בסבב הנוכחי.")
-                send_raw_heartbeat(
-                    "🔄 סריקת מאיה הושלמה: אין דוחות חדשים בפיד.")
-                save_whole_db(db)
+                print("😴 אין דיווחים חדשים לעיבוד בסבב הנוכחי.")
                 browser.close()
                 return
 
-            print(
-                f"🔔 נמצאו {len(new_reports_found)} דיווחים פוטנציאליים ל-AI. מתחיל באיסוף HTML...")
+            print(f"🔔 {len(new_reports_found)} דיווחים חדשים ל-AI. מתחיל באיסוף HTML...")
 
             batch_data_map = {}
 
@@ -407,19 +467,14 @@ def scan_maya_and_process_batch():
                 report_id = str(report.get("id"))
                 title = report.get("title", "ללא כותרת")
                 companies_list = report.get("companies", [])
-                company_name = companies_list[0].get("name",
-                                                     "לא ידוע") if companies_list else "כללי"
+                company_name = companies_list[0].get("name", "לא ידוע") if companies_list else "כללי"
                 html_link = f"https://maya.tase.co.il/he/reports/companies/{report_id}?attachmentType=htm"
 
-                print(f"📥 מוריד תוכן: {company_name} - '{title}'")
-
                 try:
-                    page.goto(html_link, wait_until="domcontentloaded",
-                              timeout=15000)
-                    report_text = extract_text_from_html(page.content())
+                    page.goto(html_link, wait_until="domcontentloaded", timeout=15000)
+                    report_text = extract_text_from_html(page.content())[:MAX_REPORT_CHARS]
 
-                    init_or_update_report_in_db(db, report_id, company_name,
-                                                title, "failed")
+                    init_or_update_report_in_db(db, report_id, company_name, title, "failed")
                     db[report_id]["report_text"] = report_text
 
                     batch_data_map[report_id] = {
@@ -428,10 +483,8 @@ def scan_maya_and_process_batch():
                         "html_link": html_link,
                         "report_text": report_text
                     }
-
                 except Exception as page_err:
-                    print(
-                        f"⚠️ דילוג על דוח {report_id} עקב בעיית טעינה: {page_err}")
+                    print(f"⚠️ דילוג על דוח {report_id} עקב בעיית טעינה: {page_err}")
                     continue
 
                 time.sleep(0.5)
@@ -443,62 +496,61 @@ def scan_maya_and_process_batch():
             for r_id, r_info in batch_data_map.items():
                 if not r_info["report_text"]:
                     continue
-                prompt_builder += f"--- תחילת דוח ---\n"
+                prompt_builder += "--- תחילת דוח ---\n"
                 prompt_builder += f"REPORT_ID: {r_id}\n"
                 prompt_builder += f"חברה: {r_info['company_name']}\n"
                 prompt_builder += f"כותרת: {r_info['title']}\n"
                 prompt_builder += f"תוכן הדוח:\n{r_info['report_text']}\n"
-                prompt_builder += f"--- סיום דוח ---\n\n"
+                prompt_builder += "--- סיום דוח ---\n\n"
 
             if not prompt_builder:
                 print("⚠️ לא נאסף מידע טקסטואלי מאף דוח בסבב הנוכחי.")
                 return
 
-            batch_response = analyze_batch_with_ai(prompt_builder)
+            batch_response = analyze_batch_with_ai(
+                prompt_builder, preferences=build_preferences_block(db))
 
+            handled_ids = set()
             if batch_response and batch_response.reports_analysis:
-                print(f"✅ התקבל ניתוח מרוכז. מעבד ומסנן לטלגרם...")
+                print("✅ התקבל ניתוח מרוכז. מעבד ומסנן לטלגרם...")
 
                 for analysis_item in batch_response.reports_analysis:
                     r_id = str(analysis_item.report_id)
+                    if r_id not in batch_data_map:
+                        continue
+                    meta = batch_data_map[r_id]
 
-                    if r_id in batch_data_map:
-                        meta = batch_data_map[r_id]
+                    # שומרים קודם ב-DB, כדי שהסימון בטלגרם יימצא בריצה הבאה
+                    init_or_update_report_in_db(db, r_id, meta['company_name'],
+                                                meta['title'], "success",
+                                                analysis_item)
+                    db[r_id]["report_text"] = None
+                    handled_ids.add(r_id)
 
-                        if analysis_item.importance_score >= 4 and not analysis_item.is_regulatory_noise:
-                            print(
-                                f"🚀 [שליחה] {meta['company_name']} עלה לטלגרם!")
-                            send_telegram_notification(meta['company_name'],
-                                                       analysis_item,
-                                                       meta['html_link'])
-                            sent_to_telegram_count += 1
-                        else:
-                            print(
-                                f"📊 [JSON בלבד] {meta['company_name']} נשמר בהיסטוריה (חשיבות {analysis_item.importance_score})")
+                    if analysis_item.importance_score >= 4 and not analysis_item.is_regulatory_noise:
+                        send_telegram_notification(meta['company_name'],
+                                                   analysis_item,
+                                                   meta['html_link'])
+                        sent_to_telegram_count += 1
+                    else:
+                        print(f"📊 נשמר בהיסטוריה בלבד (חשיבות {analysis_item.importance_score})")
 
-                        init_or_update_report_in_db(db, r_id,
-                                                    meta['company_name'],
-                                                    meta['title'], "success",
-                                                    analysis_item)
-
-                if sent_to_telegram_count == 0:
-                    send_raw_heartbeat(
-                        f"🔍 סבב הושלם: נותחו {len(batch_response.reports_analysis)} דוחות ב-AI, אך כולם קיבלו חשיבות נמוכה מ-4.")
+                print(f"📬 נשלחו {sent_to_telegram_count} התראות.")
             else:
-                print(
-                    "❌ סבב ה-Batch נכשל סופית או החזיר פלט ריק מגוגל (גם לאחר Retry). הדיווחים יישארו בסטטוס failed לסבב הבא.")
-                send_raw_heartbeat(
-                    "❌ שגיאה: סבב הניתוח ב-Gemini נכשל סופית. הדוחות המושפעים יישמרו לסבב הבא.")
+                print("❌ ניתוח ה-Batch נכשל. הדיווחים יישארו failed לסבב הבא.")
+                send_error_message("❌ שגיאה: ניתוח ה-AI נכשל. הדוחות ינוסו שוב בסבב הבא.")
+
+            # דוחות שלא קיבלו ניתוח: סופרים ניסיון
+            for r_id in batch_data_map:
+                if r_id not in handled_ids and r_id in db:
+                    db[r_id]["attempts"] = db[r_id].get("attempts", 0) + 1
 
     except Exception as e:
-        print(f"❌ שגיאה כללית במהלך סבב ה-Batch: {e}")
-        send_raw_heartbeat(f"❌ שגיאת מערכת כללית בסוכן: {str(e)[:100]}")
+        print(f"❌ שגיאה כללית במהלך הסבב: {e}")
+        send_error_message(f"❌ שגיאת מערכת בסוכן: {str(e)[:100]}")
 
     finally:
         save_whole_db(db)
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            print("📂 CURRENT DB STATUS IN CACHE:")
-            print(f.read())
 
 
 # ==========================================
@@ -506,11 +558,7 @@ def scan_maya_and_process_batch():
 # ==========================================
 
 if __name__ == "__main__":
-    print("🚀 סוכן מאיה ההיברידי (V2-Production) הופעל בהצלחה!")
-    print("המערכת תסרוק את הפיד ותבצע פניית AI מרוכזת פעם בשעה.")
-
+    print("🚀 סוכן מאיה הופעל.")
     cleanup_old_history()
-
     scan_maya_and_process_batch()
-    print(
-        f"😴 ממתין שעה אחת לסבב הבא... [{get_israel_time().strftime('%H:%M:%S')}]")
+    print("✅ הריצה הסתיימה.")
