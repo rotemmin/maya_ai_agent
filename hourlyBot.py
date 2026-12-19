@@ -495,11 +495,11 @@ def scan_maya_and_process_batch():
         print(f"❌ שגיאה כללית במהלך סבב ה-Batch: {e}")
         send_raw_heartbeat(f"❌ שגיאת מערכת כללית בסוכן: {str(e)[:100]}")
 
-    finally:
-        save_whole_db(db)
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            print("📂 CURRENT DB STATUS IN CACHE:")
-            print(f.read())
+#    finally:
+#        save_whole_db(db)
+#        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+#            print("📂 CURRENT DB STATUS IN CACHE:")
+#            print(f.read())
 
 
 # ==========================================
