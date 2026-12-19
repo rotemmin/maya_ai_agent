@@ -102,7 +102,7 @@ BLACKLIST_KEYWORDS = [
 # ==========================================
 
 def get_israel_time() -> datetime:
-    """השעה בישראל, כולל מעבר אוטומטי בין שעון קיץ לחורף"""
+    """מחזירה את השעה הנוכחית בשעון ישראל, כולל מעבר אוטומטי בין שעון קיץ לחורף"""
     return datetime.now(ZoneInfo("Asia/Jerusalem"))
 
 
@@ -553,6 +553,7 @@ def scan_maya_and_process_batch():
         save_whole_db(db)
 
 
+
 # ==========================================
 # 7. נקודת הכניסה הראשית
 # ==========================================
@@ -562,3 +563,4 @@ if __name__ == "__main__":
     cleanup_old_history()
     scan_maya_and_process_batch()
     print("✅ הריצה הסתיימה.")
+

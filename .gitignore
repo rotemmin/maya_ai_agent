@@ -3,3 +3,4 @@
 processed/
 *.json
 __pycache__/
+.idea/
